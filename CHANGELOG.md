@@ -1,5 +1,17 @@
 # Changes
 
+## Unreleased
+
+- Retry a failed tune after the next sample block instead of losing the hop.
+- Accept a frame only near the time its transmitter was predicted to send. A
+  junk frame with a valid CRC could move the schedule, and about 50 frames were
+  then missed until the receiver synchronized again. New options `slot_early`,
+  `slot_late` and `max_missed`.
+- Count reception by the time of each frame and missed slot, within the
+  interval of the archive record. `rxCheckPercent` no longer drops when WeeWX
+  handles an archive event late, nor hides a missed frame.
+- Add `log_missed` to log each missed frame without debug logging.
+
 ## 0.23.0 (2026-11-17)
 
 - Add the sixteenths of a mph that newer transmitters send with the wind

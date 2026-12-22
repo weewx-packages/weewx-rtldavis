@@ -15,7 +15,10 @@ Options belong in `[Rtldavis]` in `weewx.conf`.
 | `gain` | `auto` | Tuner gain in dB, or `auto`. The nearest gain the tuner supports is used. |
 | `ppm` | `0` | Expected frequency error of the dongle in ppm. The frequency search starts there. |
 | `debug_parse`, `debug_rain` | `0` | Parser detail level 0–3 and rain debug messages. WeeWX debug logging must also be enabled. |
-| `debug_rtld` | `0` | 1 or more logs every hop and frame of the receiver. WeeWX debug logging must also be enabled. |
+| `debug_rtld` | `0` | 1 or more logs every hop and frame of the receiver. WeeWX debug logging must also be enabled. Turn both off after troubleshooting: about 33,000 log lines a day per transmitter can delay the receiver and cost frames. |
+| `log_missed` | `False` | Log every missed frame, also without debug logging. |
+| `slot_early`, `slot_late` | `0.15`, `0.30` | Seconds before and after its predicted time within which a frame is accepted. |
+| `max_missed` | `51` | Missed frames in a row after which the receiver synchronizes with the transmitter again. Lower values recover sooner from a lost schedule, but lose more frames where reception is poor. |
 | `save_pct_good_per_transmitter` | `False` | Archive reception percentages for up to four active transmitters. |
 | `log_humidity_raw` | `False` | Log changes in the unconverted humidity value. |
 | `sensor_map` | built-in mapping | Nested mapping from WeeWX field names to decoded observations. Entries are merged into the built-in mapping. |
@@ -71,7 +74,9 @@ unit groups. Overall reception uses the standard `rxCheckPercent` field.
 
 Reception statistics start after the first archive establishes a baseline.
 They count the first four configured transmitters, ordered by channel. A silent
-transmitter contributes zero reception.
+transmitter contributes zero reception. Each frame and each missed slot counts
+in the archive interval in which it was sent. Time spent searching or
+synchronizing counts as missed.
 
 `freqError0` … `freqError4` hold the learned offset in Hz of one transmitter on
 each of the five EU channels, from the channel's table frequency. With several
@@ -86,6 +91,12 @@ frame from the same transmitter within two seconds is ignored. Frames of eight
 zero bytes, which pass the CRC, are discarded. The driver discards frames whose
 message type no transmitter sends: 0, 1, 0xB, 0xD and 0xF from an ISS,
 anemometer or temperature/humidity station.
+
+Once in sync, the receiver also rejects a frame that arrives more than
+`slot_early` before or `slot_late` after the predicted time, so that a corrupt
+frame with a valid CRC cannot move the hop schedule. The first three frames
+after synchronizing are not checked. Two rejected frames a whole number of
+periods apart are taken for the real schedule, and the receiver follows them.
 
 Rain counter changes below zero are treated as wraparound only below -100.
 Changes above 60 tips are rejected. Rejected counters do not replace the last

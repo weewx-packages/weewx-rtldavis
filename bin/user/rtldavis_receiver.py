@@ -34,6 +34,7 @@ therefore searches several tuning offsets. Afterwards it corrects the tuning per
 transmitter and channel from the frequency error of each received frame.
 """
 
+import collections
 import ctypes
 import ctypes.util
 import grp
@@ -93,6 +94,27 @@ RECEIVE_WINDOW = PERIOD_STEP + 0.3
 BURST_GUARD = 2.0
 # Missed frames in a row after which a transmitter is searched for again.
 MAX_MISSED = 51
+# A CRC-valid junk frame accepted in place of a real one moves the schedule, and
+# every later window then closes before the real frame arrives. Once in sync, a
+# frame is therefore accepted only from SLOT_EARLY seconds before to SLOT_LATE
+# seconds after its predicted time. Real frames were measured within 0.04 s, and
+# up to 0.23 s late under CPU load; junk was 0.27 s or more off.
+SLOT_EARLY = 0.15
+SLOT_LATE = 0.30
+# Frames accepted unchecked after each synchronization, while the schedule settles.
+SETTLE_FRAMES = 3
+# Two rejected frames a whole number of periods apart, within this many seconds,
+# are the real schedule. The receiver moves to it.
+REANCHOR_TOLERANCE = 0.05
+# Share of an accepted frame's distance from its predicted time taken into the
+# schedule, so one late time stamp does not move the next prediction in full.
+SLOT_GAIN = 0.5
+# Message types no transmitter sends. The driver also rejects 0xF, but not from a
+# leaf/soil station, which the receiver cannot tell from the others.
+INVALID_TYPES = (0x0, 0x1, 0xB, 0xD)
+# Received frames and missed slots remembered for the reception statistics: more
+# than two hours of one transmitter.
+SLOT_HISTORY = 4000
 
 # Tuning offsets in Hz searched one after another until the first frame. Each is
 # also searched at three digital shifts 20 kHz apart, and each shift decodes
@@ -188,6 +210,13 @@ class Receiver:
         self._missed_channels = set()
         self._reported = set()
         self._probation = None
+        self.slot_early = SLOT_EARLY
+        self.slot_late = SLOT_LATE
+        self.max_missed = MAX_MISSED
+        self.log_missed = False
+        # Written by the radio thread, read by WeeWX.
+        self._slots = collections.deque(maxlen=SLOT_HISTORY)
+        self._slots_lock = threading.Lock()
 
     def start(self, now):
         """Start listening from a new sample stream.
@@ -251,11 +280,19 @@ class Receiver:
             frequency (int): Frequency in Hz the dongle was tuned to.
         """
         transmitter = candidate.payload[0] & 7
+        message_type = candidate.payload[0] >> 4
+        if message_type in INVALID_TYPES:
+            log.debug("discarding frame with message type 0x%x, which no transmitter "
+                      "sends: %s", message_type, candidate.payload.hex())
+            return None
         previous = self._accepted.get(transmitter)
         # A noisy burst can decode twice, even with two different CRC-valid
         # payloads. A transmitter never sends twice within 2.5 s.
         if previous is not None and now - previous < BURST_GUARD:
             log.debug("ignoring second decode of a burst: %s", candidate.payload.hex())
+            return None
+        visit = self._slot_check(transmitter, now, candidate)
+        if visit is False:
             return None
         self._accepted[transmitter] = now
         # Another station's transmitter may be off by a different amount, and
@@ -269,6 +306,8 @@ class Receiver:
         i = self.index[transmitter]
         self.counts[i] += 1
         self._missed[i] = 0
+        self._settled_frames[i] += 1
+        self._record_slot(now, i, True)
         hop = False
         if self._syncing:
             if self._last_visit[i] is None:
@@ -284,17 +323,77 @@ class Receiver:
                 self._last_visit[i] = now
         else:
             self._last_hop[i] = self.sequence_of[channel]
-            self._last_visit[i] = now
-            self._check_probation(now, hit=True)
-            hop = True
+            self._last_visit[i] = visit
+            # After a false lock the receiver is synchronizing again and must not hop.
+            hop = not self._check_probation(now, hit=True)
         frame = Frame(transmitter, candidate.payload, now, tuple(self.counts),
                       channel, offset, candidate.frequency_error)
         log.debug("frame %s from channel %d on %d Hz, error %+.0f Hz",
                   candidate.payload.hex(), transmitter + 1,
                   frequency, candidate.frequency_error)
         if hop:
-            self._hop_next(now)
+            # The schedule can lie slightly after an early frame. The next visit
+            # is still one period on.
+            self._hop_next(max(now, self._last_visit[i]))
         return frame
+
+    def _slot_check(self, transmitter, now, candidate):
+        """Check a frame against the time its transmitter was predicted to send.
+
+        Args:
+            transmitter (int): Zero-based ID of the sender.
+            now (float): Time of the frame's sync word.
+            candidate (user.rtldavis_dsp.Candidate): The decoded frame.
+
+        Returns:
+            float|bool: The time to continue the schedule from, or False to reject
+            the frame.
+        """
+        i = self.index.get(transmitter)
+        if i is None or self._syncing or self._settled_frames[i] < SETTLE_FRAMES:
+            return now
+        period = transmitter_period(transmitter)
+        periods = max(1, int(round((now - self._last_visit[i]) / period)))
+        predicted = self._last_visit[i] + periods * period
+        error = now - predicted
+        if -self.slot_early <= error <= self.slot_late:
+            self._off_slot[i] = None
+            return predicted + SLOT_GAIN * error
+        previous, self._off_slot[i] = self._off_slot[i], now
+        if previous is not None:
+            periods = int(round((now - previous) / period))
+            if periods >= 1 and abs(now - previous - periods * period) <= REANCHOR_TOLERANCE:
+                log.info("Two frames from channel %d agree on a time %+.3f s from the "
+                         "predicted one; following them", transmitter + 1, error)
+                self._off_slot[i] = None
+                return now
+        log.debug("rejected off-slot frame %+.3f s from the predicted time: %s",
+                  error, candidate.payload.hex())
+        return False
+
+    def _record_slot(self, when, i, received):
+        """Remember a received frame or a missed slot of transmitter index i."""
+        with self._slots_lock:
+            self._slots.append((when, i, received))
+
+    def slots_between(self, i, start, end):
+        """Count the slots of one transmitter in an interval. Safe from any thread.
+
+        Args:
+            i (int): Position of the transmitter among the configured ones,
+                ordered by ID.
+            start (float): Start of the interval, exclusive, in the clock the
+                receiver is fed with.
+            end (float): End of the interval, inclusive.
+
+        Returns:
+            tuple[int, int]: Frames received and slots missed.
+        """
+        with self._slots_lock:
+            slots = [received for when, j, received in self._slots
+                     if j == i and start < when <= end]
+        received = sum(slots)
+        return received, len(slots) - received
 
     def _learn(self, transmitter, channel, offset):
         """Record a measured offset from the band table and return the learned one.
@@ -359,6 +458,8 @@ class Receiver:
         self._last_visit = [None] * len(self.transmitters)
         self._last_hop = [0] * len(self.transmitters)
         self._missed = [0] * len(self.transmitters)
+        self._settled_frames = [0] * len(self.transmitters)
+        self._off_slot = [None] * len(self.transmitters)
         self._tune(0, self.transmitters[0])
         self._deadline = now + self.sync_period
         if not self.locked:
@@ -429,10 +530,12 @@ class Receiver:
         self._last_hop[i] = (self._last_hop[i] + 1) % len(self.pattern)
         self._missed[i] += 1
         self._missed_channels.add(self._expected)
-        log.debug("missed frame %d in a row from channel %d", self._missed[i], transmitter + 1)
+        self._record_slot(self._last_visit[i], i, False)
+        log.log(logging.INFO if self.log_missed else logging.DEBUG,
+                "missed frame %d in a row from channel %d", self._missed[i], transmitter + 1)
         if self._check_probation(now, hit=False):
             return
-        if self._missed[i] > MAX_MISSED:
+        if self._missed[i] > self.max_missed:
             log.info("Lost transmitter on channel %d, synchronizing again", transmitter + 1)
             self._synchronize(now)
         else:
@@ -780,11 +883,12 @@ class Radio(threading.Thread):
                         for frame in self.receiver.feed(data, arrival):
                             self.frames.put(frame)
                         if self.receiver.frequency != tuned:
-                            tuned = self.receiver.frequency
                             try:
-                                dongle.tune(tuned)
+                                dongle.tune(self.receiver.frequency)
+                                # Only now, so that a failed tune is retried
+                                # after the next block.
+                                tuned = self.receiver.frequency
                             except OSError as e:
-                                # The next hop retunes anyway; one failure is not fatal.
                                 log.warning("%s", e)
                         if dropped[0]:
                             log.warning("Processing fell behind; %d sample blocks lost",

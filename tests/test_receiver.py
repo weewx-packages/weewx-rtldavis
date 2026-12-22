@@ -281,3 +281,106 @@ def test_dongle_is_not_closed_during_a_read():
             break
         time.sleep(0.02)
     assert dongle.closed
+
+
+def synchronized(frames=4):
+    """Return a receiver that followed transmitter 0, and its next send time."""
+    rx = receiver.Receiver('US', [0])
+    rx.start(0.0)
+    for k in range(frames):
+        assert accept(rx, 1.0 + k * receiver.BASE_PERIOD)
+    return rx, 1.0 + frames * receiver.BASE_PERIOD
+
+
+def accept(rx, when, data=None):
+    return rx._accept(dsp.Candidate(0, data or payload(0, 0), 0.0), when,
+                      rx.channel, rx.frequency)
+
+
+def test_junk_frame_does_not_move_the_schedule():
+    rx, slot = synchronized()
+    deadline = rx._deadline
+    assert accept(rx, slot - 0.5) is None
+    assert rx._deadline == deadline
+    assert accept(rx, slot + 0.01)
+    assert rx.slots_between(0, 0.0, slot + 1) == (5, 0)
+
+
+def test_late_frame_moves_the_schedule_by_half():
+    rx, slot = synchronized()
+    assert accept(rx, slot + 0.2)
+    assert rx._last_visit[0] == pytest.approx(slot + 0.1)
+
+
+def test_receiver_follows_two_frames_that_agree():
+    rx, slot = synchronized()
+    assert accept(rx, slot - 0.5) is None
+    rx._timeout(rx._deadline)
+    assert accept(rx, slot - 0.5 + receiver.BASE_PERIOD)
+    assert rx._last_visit[0] == pytest.approx(slot - 0.5 + receiver.BASE_PERIOD)
+
+
+def test_impossible_message_type_does_not_reach_the_schedule():
+    rx = receiver.Receiver('US', [0])
+    rx.start(0.0)
+    assert accept(rx, 1.0, bytes([0xB0]) + payload(0, 0)[1:]) is None
+    assert not rx.locked
+    # Leaf/soil stations send type 0xF.
+    assert accept(rx, 1.0, bytes([0xF0]) + payload(0, 0)[1:])
+
+
+def test_false_lock_noticed_on_a_received_frame_synchronizes():
+    rx, slot = synchronized(1)
+    for _ in range(receiver.PROBATION_MINIMUM - 1):
+        rx._timeout(rx._deadline)
+    assert rx.locked
+    accept(rx, slot + (receiver.PROBATION_MINIMUM - 1) * receiver.BASE_PERIOD)
+    assert not rx.locked
+    assert rx._syncing
+
+
+def test_missed_frames_are_logged_on_request(caplog):
+    caplog.set_level('INFO')
+    rx, slot = synchronized()
+    rx._timeout(rx._deadline)
+    assert 'missed frame' not in caplog.text
+    rx.log_missed = True
+    rx._timeout(rx._deadline)
+    assert 'missed frame 2 in a row from channel 1' in caplog.text
+    assert rx.slots_between(0, 0.0, slot + 10) == (4, 2)
+
+
+class FailingTuneDongle(EmptyAsyncDongle):
+    """Rejects the second tune, as librtlsdr does now and then."""
+
+    def __init__(self, radio):
+        EmptyAsyncDongle.__init__(self, radio)
+        self.tunes = []
+
+    def tune(self, frequency):
+        self.tunes.append(frequency)
+        if len(self.tunes) == 2:
+            raise OSError('librtlsdr failed to tune')
+
+    def stream(self, receive, synchronous=False):
+        for _ in range(3):
+            receive(bytes([127, 128]) * 8192, 0.0)
+        for _ in range(100):
+            if len(self.tunes) >= 3:
+                break
+            time.sleep(0.02)
+        self.radio._stopping.set()
+        return 0
+
+
+def test_failed_tune_is_retried(monkeypatch):
+    radio = receiver.Radio(receiver.Receiver('EU', [0]))
+    dongle = FailingTuneDongle(radio)
+
+    def feed(data, arrival):
+        radio.receiver.frequency = 868200000
+        return []
+
+    monkeypatch.setattr(radio.receiver, 'feed', feed)
+    radio._run_dongle(dongle)
+    assert dongle.tunes[1:] == [868200000, 868200000]

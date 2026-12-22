@@ -127,21 +127,42 @@ def test_stats_in_archive_include_silent_transmitter(driver, monkeypatch):
     driver.tr_count = 2
     driver.stats['activeTrIds'][:2] = [0, 1]
     driver.stats['last_ts'] = 100
-    driver.stats['curr_cnt'][:2] = [10, 0]
     monkeypatch.setattr(rtl.time, 'time', lambda: 126)
+    monkeypatch.setattr(rtl.time, 'monotonic', lambda: 26)
+    for slot in range(10):
+        driver._radio.receiver._record_slot(1 + slot * 2.5625, 0, True)
     event = SimpleNamespace(record={})
     driver.new_archive_record(event)
-    assert event.record['rxCheckPercent'] == pytest.approx(1000 / 19)
+    assert event.record['rxCheckPercent'] == pytest.approx(1000 / 20)
 
 
-def test_stats_short_interval_and_reset(driver, monkeypatch):
-    driver.stats['activeTrIds'][0] = 0
+def test_reception_counts_by_frame_time(driver, monkeypatch):
+    # The archive event for 400 is handled 4 s late, when two more frames have
+    # arrived. They belong to the next record and must not hide the missed slot.
     driver.stats['last_ts'] = 100
-    driver.stats['curr_cnt'][0] = 1
+    receiver = driver._radio.receiver
+    for slot in range(120):
+        receiver._record_slot(1100.5 + slot * 2.5625, 0, slot != 50)
+    monkeypatch.setattr(rtl.time, 'time', lambda: 404)
+    monkeypatch.setattr(rtl.time, 'monotonic', lambda: 1404)
+    event = SimpleNamespace(record={'dateTime': 400})
+    driver.new_archive_record(event)
+    assert event.record['rxCheckPercent'] == pytest.approx(100 * 116 / 117)
+    assert driver.stats['last_ts'] == 400
+
+
+def test_receiver_options(monkeypatch):
+    monkeypatch.setattr(rtldavis_receiver.Radio, 'start', lambda self: None)
+    receiver = rtl.RtldavisDriver(None, {'Rtldavis': {
+        'slot_early': '0.2', 'slot_late': '0.25', 'max_missed': '10',
+        'log_missed': 'true'}})._radio.receiver
+    assert (receiver.slot_early, receiver.slot_late, receiver.max_missed,
+            receiver.log_missed) == (0.2, 0.25, 10, True)
+
+
+def test_stats_short_interval(driver, monkeypatch):
+    driver.stats['last_ts'] = 100
     monkeypatch.setattr(rtl.time, 'time', lambda: 101)
-    driver.new_archive_record(SimpleNamespace(record={}))
-    driver.stats['last_cnt'][0] = 100
-    monkeypatch.setattr(rtl.time, 'time', lambda: 120)
     event = SimpleNamespace(record={})
     driver.new_archive_record(event)
     assert 'rxCheckPercent' not in event.record
@@ -180,10 +201,9 @@ def test_captured_multi_transmitter_log_has_no_phantom_rain(driver):
     assert sum(packet.get('rain') or 0 for packet in packets) == 0
 
 
-def test_frame_counts_reach_archive_statistics(driver):
+def test_frame_to_packet(driver):
     frame = rtldavis_receiver.Frame(0, frame_bytes(), 0.0, (7,), 2, -1234.4)
     packet = driver._frame_to_packet(frame)
-    assert driver.stats['curr_cnt'] == [7, 0, 0, 0]
     assert packet['outTemp'] == pytest.approx((59.3 - 32) * 5 / 9)
     assert 'hailRate' not in packet
     driver.transm_to_store = 0
