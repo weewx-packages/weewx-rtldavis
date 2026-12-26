@@ -506,6 +506,10 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
 
         receiver = user.rtldavis_receiver.Receiver(
             self.frequency, [i for i in range(8) if self.transmitters & (1 << i)], self.ppm)
+        receiver.slot_early = float(stn_dict.get('slot_early', receiver.slot_early))
+        receiver.slot_late = float(stn_dict.get('slot_late', receiver.slot_late))
+        receiver.max_missed = int(stn_dict.get('max_missed', receiver.max_missed))
+        receiver.log_missed = tobool(stn_dict.get('log_missed', False))
         self._radio = user.rtldavis_receiver.Radio(receiver, self.device, self.gain)
         # Set per loop by genLoopPackets; see there.
         self.transm_to_store = None
@@ -527,7 +531,7 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
         for channel in selected:
             if channel:
                 transmitters |= 1 << (channel - 1)
-        # program main.go reports the current msg count for the first 4 active transmitters
+        # reception is counted for the first 4 active transmitters
         # table self.stats['activeTrIds'] contain the transmitter ID's (range 0-7) of
         # the active transmitters.
         # This is used as a pointer to self.stats['loop_times'] in _update_summaries.
@@ -589,8 +593,6 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
             'activeTrIdPtrs': [0] * 8, # pointer to active transmitter
             'curr_ts': 0,              # time stamp of current archive  
             'last_ts': 0,              # time stamp of previous archive
-            'curr_cnt': [0] * 4,       # received messages since startup at current archive
-            'last_cnt': [0] * 4,       # received messages since startup at previous archive
             'max_count': [0] * 4,      # max to receive messages per transmitter current archive period
             'count': [0] * 4,          # received messages per transmitter current archive period 
             'missed': [0] * 4,         # missed messages per transmitter current archive period
@@ -600,33 +602,36 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
     def _reset_stats(self):
         self.stats['last_ts'] = self.stats['curr_ts']
         for i in range(0, 4):
-            self.stats['last_cnt'][i] = self.stats['curr_cnt'][i]
             self.stats['pct_good'][i] = None
         self.stats['pct_good_all'] = None
 
-    def _update_stats(self, curr_cnt0, curr_cnt1, curr_cnt2, curr_cnt3):
-        # update the statistics
-        # save the message counts since startup
-        self.stats['curr_cnt'][0] = int(curr_cnt0)
-        self.stats['curr_cnt'][1] = int(curr_cnt1)
-        self.stats['curr_cnt'][2] = int(curr_cnt2)
-        self.stats['curr_cnt'][3] = int(curr_cnt3)
+    def _update_summaries(self, record_ts):
+        """Calculate reception percentages of the first four transmitters.
 
-    def _update_summaries(self):
-        """Calculate reception percentages for the four counters in receiver output."""
-        self.stats['curr_ts'] = int(time.time())
+        Frames and missed slots count by the time they were sent, not by when
+        WeeWX handles the archive event, which varies by seconds.
+
+        Args:
+            record_ts (int|None): dateTime of the archive record, which ends its
+                interval. None uses the current time.
+        """
+        self.stats['curr_ts'] = int(record_ts or time.time())
         period = self.stats['curr_ts'] - self.stats['last_ts']
         if self.stats['last_ts'] <= 0 or period <= 0:
             return
+        # The receiver keeps time with time.monotonic().
+        end = self.stats['curr_ts'] - (time.time() - time.monotonic())
         total_count = total_expected = 0
         for i in range(min(self.tr_count, 4)):
-            expected = int(period // self.stats['loop_times'][self.stats['activeTrIds'][i]])
-            count = self.stats['curr_cnt'][i] - self.stats['last_cnt'][i]
-            # A receiver restart resets cumulative counters. Its partial
-            # interval has no meaningful percentage; start again next archive.
-            if expected <= 0 or count < 0:
+            count, missed = self._radio.receiver.slots_between(i, end - period, end)
+            expected = count + missed
+            # An interval holds the nominal number of slots or one more or less.
+            # Fewer means that the receiver was searching or synchronizing.
+            nominal = int(round(period / self.stats['loop_times'][self.stats['activeTrIds'][i]]))
+            if expected < nominal - 1:
+                expected = nominal
+            if expected <= 0:
                 continue
-            count = min(count, expected)
             self.stats['count'][i] = count
             self.stats['max_count'][i] = expected
             self.stats['missed'][i] = expected - count
@@ -644,7 +649,7 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
         """
         logdbg("new_archive_record")
         # calculations per archive period
-        self._update_summaries()  # calculate summaries
+        self._update_summaries(event.record.get('dateTime'))  # calculate summaries
         # Store the summaries in the database
         # for the pct_good values in the DEFAULT_SENSOR_MAP
         if self.stats['pct_good_all'] is not None:
@@ -714,8 +719,6 @@ class RtldavisDriver(weewx.drivers.AbstractDevice, weewx.engine.StdService):
             frequency offset on the frame's channel. None for a frame without
             observations.
         """
-        counts = list(frame.counts[:4]) + [0] * (4 - len(frame.counts[:4]))
-        self._update_stats(*counts)
         data = self.parse_readings(frame.payload)
         if not data:
             return None

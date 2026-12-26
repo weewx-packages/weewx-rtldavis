@@ -22,7 +22,8 @@ journalctl -u weewx -f
 | `Receiving transmitter on channel …` | The transmitter is in sync; observations follow. |
 | `Heard a Davis transmitter on channel …, but only channel … is configured.` | Another channel is on the air. If it is yours, set that channel in `[Rtldavis]`. |
 | `Few frames arrive at …; the first one probably came from a neighbouring channel.` | The first frame was a transmitter on another channel. The search continues. |
-| `Lost transmitter on channel …, synchronizing again` | 51 frames in a row were missed. The receiver waits for the transmitter again. |
+| `Lost transmitter on channel …, synchronizing again` | More than `max_missed` frames in a row were missed, 51 by default. The receiver waits for the transmitter again. |
+| `Two frames from channel … agree on a time … from the predicted one` | The schedule had drifted from the transmitter. The receiver follows the frames; nothing to do. |
 | `No Davis transmitter heard for … s, searching the frequency again` | Nothing at all was received for two synchronization periods. |
 
 If the search runs through all five steps repeatedly, check the frequency band,
